@@ -129,29 +129,15 @@ token allowed_char_for_token {
 	memcpy($$, $1, strlen($1));
 	$$[strlen($1)] = $2;
 	$$[strlen($1) + 1] = 0;
-    // snprintf($$, 8192, "%s%c", $1, $2);
 };
 
 /*
 ** The following 2 rules define text.
 */
-/*
- *
- * Rule 3: Allowed characters in text
- *
- * An excerpt from RFC 2616, section 2.2:
- * --
- * The TEXT rule is only used for descriptive field contents and values
- * that are not intended to be interpreted by the message parser. Words
- * of *TEXT MAY contain characters from character sets other than ISO-
- * 8859-1 [22] only when encoded according to the rules of RFC 2047
- * [14].
- *
- * TEXT = <any OCTET except CTLs, but including LWS>
- * --
- *
- */
 
+/*
+ * Rule 3: Allowed characters in text
+ */
 allowed_char_for_text:
 allowed_char_for_token; |
 t_separators {
@@ -165,8 +151,7 @@ t_slash {
 };
 
 /*
- * Rule 4: Text is a sequence of characters allowed in text as per RFC. May
- * 	   also contains spaces.
+ * Rule 4: Text is a sequence of characters allowed in text per RFC.
  */
 text: allowed_char_for_text {
 	YPRINTF("text: Matched rule 1.\n");
@@ -178,7 +163,6 @@ text ows allowed_char_for_text {
 	memcpy($$ + strlen($1), $2, strlen($2));
 	$$[strlen($1) + strlen($2)] = $3;
 	$$[strlen($1) + strlen($2) + 1] = 0;
-	// snprintf($$, 8192, "%s%s%c", $1, $2, $3);
 };
 
 /*
@@ -218,12 +202,19 @@ request_header : token ows t_colon ows text ows t_crlf
     parsing_request->header_count++;
 };
 
+/* One or more headers */
 request_headers:
       request_header
     | request_headers request_header
 ;
 
-request: request_line request_headers t_crlf{
+/* Zero or more headers (optional) */
+request_headers_opt:
+      /* empty */
+    | request_headers
+;
+
+request: request_line request_headers_opt t_crlf {
 	YPRINTF("parsing_request: Matched Success.\n");
 	return SUCCESS;
 };

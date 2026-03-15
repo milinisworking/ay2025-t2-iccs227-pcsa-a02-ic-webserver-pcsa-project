@@ -1,6 +1,7 @@
 /*
  * icws.c  —  IC Web Server, Milestone 1
  * Sequential HTTP/1.1 server for static GET/HEAD requests.
+ * Supports persistent (keep-alive) connections.
  */
 
 #define _GNU_SOURCE
@@ -15,7 +16,6 @@
 #include <sys/types.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
-#include <sys/sendfile.h>
 #include <netinet/in.h>
 #include <arpa/inet.h>
 #include <fcntl.h>
@@ -24,9 +24,9 @@
 #include "parse.h"
 
 /* ── tunables ────────────────────────────────────────────────────────── */
-#define BACKLOG       128
-#define RECV_BUF_SIZE 8192   /* max header size we accept          */
-#define SEND_BUF_SIZE 65536  /* file-copy buffer                   */
+#define BACKLOG        128
+#define RECV_BUF_SIZE  8192   /* max header size we accept          */
+#define SEND_BUF_SIZE  65536  /* file-copy buffer                   */
 
 /* ── globals set by signal handler ──────────────────────────────────── */
 static volatile int running = 1;
@@ -54,7 +54,7 @@ static ssize_t write_all(int fd, const void *buf, size_t n) {
     return (ssize_t)n;
 }
 
-/* RFC-1123 date string into buf (must be ≥ 30 bytes) */
+/* RFC-1123 date string into buf (must be >= 30 bytes) */
 static void http_date(char *buf, size_t len) {
     time_t now = time(NULL);
     struct tm *tm = gmtime(&now);
@@ -101,75 +101,155 @@ static void send_error(int fd, int code, const char *reason) {
     write_all(fd, body, blen);
 }
 
+/*
+ * Look up a named header value in the parsed request.
+ * Returns NULL if not found. Case-insensitive.
+ */
+static const char *find_header(Request *req, const char *name) {
+    for (int i = 0; i < req->header_count; i++) {
+        if (strcasecmp(req->headers[i].header_name, name) == 0)
+            return req->headers[i].header_value;
+    }
+    return NULL;
+}
+
+/*
+ * Resolve the URI to a real filesystem path under www_root.
+ * Returns 0 on success (filepath filled), -1 if the path is unsafe
+ * (e.g. tries to escape www_root with "/../").
+ */
+static int resolve_path(const char *www_root, const char *uri,
+                        char *filepath, size_t filepath_sz) {
+    /* Build candidate path */
+    if (uri[strlen(uri) - 1] == '/')
+        snprintf(filepath, filepath_sz, "%s%sindex.html", www_root, uri);
+    else
+        snprintf(filepath, filepath_sz, "%s%s", www_root, uri);
+
+    /* Resolve symlinks / ".." with realpath */
+    char resolved[4096];
+    if (realpath(filepath, resolved) == NULL)
+        return -1;   /* file doesn't exist or I/O error */
+
+    /* Make sure the resolved path is still under www_root */
+    char root_resolved[4096];
+    if (realpath(www_root, root_resolved) == NULL)
+        return -1;
+
+    size_t root_len = strlen(root_resolved);
+    if (strncmp(resolved, root_resolved, root_len) != 0)
+        return -1;   /* path escapes www_root */
+
+    strncpy(filepath, resolved, filepath_sz - 1);
+    filepath[filepath_sz - 1] = '\0';
+    return 0;
+}
+
 /* ── core request handler ────────────────────────────────────────────── */
 
-static void handle_request(int conn_fd, const char *www_root) {
-
-    /* ── 1. Read the request headers ─────────────────────────────────── */
+/*
+ * Handle one HTTP request on conn_fd.
+ * Returns 1 if the connection should be kept alive, 0 to close.
+ */
+static int handle_one_request(int conn_fd, const char *www_root,
+                               char *leftover, int *leftover_len) {
+    /* ── 1. Read headers, accumulating until \r\n\r\n ────────────────── */
     char buf[RECV_BUF_SIZE + 1];
-    memset(buf, 0, sizeof(buf));
     int  total = 0;
-    int  found = 0;   /* did we see \r\n\r\n ? */
+    int  found = 0;
 
-    while (total < RECV_BUF_SIZE) {
+    /* Carry over any bytes from the previous request on this connection */
+    if (*leftover_len > 0) {
+        memcpy(buf, leftover, *leftover_len);
+        total = *leftover_len;
+        *leftover_len = 0;
+        /* Check if we already have a complete header block */
+        if (memmem(buf, total, "\r\n\r\n", 4)) found = 1;
+    }
+
+    while (!found && total < RECV_BUF_SIZE) {
         ssize_t n = read(conn_fd, buf + total, RECV_BUF_SIZE - total);
-        if (n <= 0) return;   /* connection closed or error */
+        if (n < 0) {
+            if (errno == EINTR) continue;
+            return 0;
+        }
+        if (n == 0) return 0;   /* connection closed by client */
         total += n;
-        /* look for end-of-headers */
         if (memmem(buf, total, "\r\n\r\n", 4)) { found = 1; break; }
     }
 
     if (!found) {
-        /* headers too large */
         send_error(conn_fd, 400, "Bad Request");
-        return;
+        return 0;
+    }
+
+    /* Locate exactly where the header block ends */
+    char *hdr_end = memmem(buf, total, "\r\n\r\n", 4);
+    int   hdr_len = (int)(hdr_end - buf) + 4;   /* includes trailing \r\n\r\n */
+
+    /* Anything beyond the header block belongs to the next request */
+    int excess = total - hdr_len;
+    if (excess > 0) {
+        memcpy(leftover, buf + hdr_len, excess);
+        *leftover_len = excess;
     }
 
     /* ── 2. Parse ─────────────────────────────────────────────────────── */
-    Request *req = parse(buf, total, conn_fd);
+    buf[hdr_len] = '\0';
+    Request *req = parse(buf, hdr_len, conn_fd);
     if (!req) {
         send_error(conn_fd, 400, "Bad Request");
-        return;
+        return 0;
     }
 
     /* ── 3. Check HTTP version ────────────────────────────────────────── */
-    if (strcmp(req->http_version, "HTTP/1.1") != 0 &&
-        strcmp(req->http_version, "HTTP/1.0") != 0) {
+    int http11 = (strcmp(req->http_version, "HTTP/1.1") == 0);
+    int http10 = (strcmp(req->http_version, "HTTP/1.0") == 0);
+    if (!http11 && !http10) {
         send_error(conn_fd, 505, "HTTP Version Not Supported");
         free(req->headers); free(req);
-        return;
+        return 0;
     }
 
-    /* ── 4. Check method ──────────────────────────────────────────────── */
+    /* ── 4. Determine connection persistence ──────────────────────────── */
+    /*
+     * HTTP/1.1 defaults to keep-alive unless the client says "close".
+     * HTTP/1.0 defaults to close unless the client says "keep-alive".
+     */
+    int keep_alive = http11;   /* default */
+    const char *conn_hdr = find_header(req, "Connection");
+    if (conn_hdr) {
+        if (strcasecmp(conn_hdr, "close")      == 0) keep_alive = 0;
+        if (strcasecmp(conn_hdr, "keep-alive") == 0) keep_alive = 1;
+    }
+
+    /* ── 5. Check method ──────────────────────────────────────────────── */
     int is_head = (strcmp(req->http_method, "HEAD") == 0);
     int is_get  = (strcmp(req->http_method, "GET")  == 0);
 
     if (!is_get && !is_head) {
         send_error(conn_fd, 501, "Not Implemented");
         free(req->headers); free(req);
-        return;
+        return keep_alive;
     }
 
-    /* ── 5. Build filesystem path ─────────────────────────────────────── */
-    char filepath[4096 + 256];
-
-    /* If URI ends with '/', serve index.html */
-    const char *uri = req->http_uri;
-    if (uri[strlen(uri) - 1] == '/') {
-        snprintf(filepath, sizeof(filepath), "%s%sindex.html", www_root, uri);
-    } else {
-        snprintf(filepath, sizeof(filepath), "%s%s", www_root, uri);
+    /* ── 6. Build filesystem path (with path-traversal protection) ────── */
+    char filepath[4096];
+    if (resolve_path(www_root, req->http_uri, filepath, sizeof(filepath)) < 0) {
+        send_error(conn_fd, 404, "Not Found");
+        free(req->headers); free(req);
+        return keep_alive;
     }
 
-    /* ── 6. Stat the file ─────────────────────────────────────────────── */
+    /* ── 7. Stat the file ─────────────────────────────────────────────── */
     struct stat st;
     if (stat(filepath, &st) < 0 || !S_ISREG(st.st_mode)) {
         send_error(conn_fd, 404, "Not Found");
         free(req->headers); free(req);
-        return;
+        return keep_alive;
     }
 
-    /* ── 7. Build and send response headers ───────────────────────────── */
+    /* ── 8. Build and send response headers ───────────────────────────── */
     char date[64], last_mod[64];
     http_date(date, sizeof(date));
 
@@ -181,33 +261,50 @@ static void handle_request(int conn_fd, const char *www_root) {
         "HTTP/1.1 200 OK\r\n"
         "Date: %s\r\n"
         "Server: icws/1.0\r\n"
-        "Connection: close\r\n"
+        "Connection: %s\r\n"
         "Content-Type: %s\r\n"
         "Content-Length: %ld\r\n"
         "Last-Modified: %s\r\n"
         "\r\n",
-        date, mime_type(filepath), (long)st.st_size, last_mod);
+        date,
+        keep_alive ? "keep-alive" : "close",
+        mime_type(filepath),
+        (long)st.st_size,
+        last_mod);
 
-    write_all(conn_fd, hdr, hlen);
+    if (write_all(conn_fd, hdr, hlen) < 0) {
+        free(req->headers); free(req);
+        return 0;
+    }
 
-    /* ── 8. Send body (GET only) ──────────────────────────────────────── */
+    /* ── 9. Send body (GET only) ──────────────────────────────────────── */
     if (is_get) {
         int file_fd = open(filepath, O_RDONLY);
         if (file_fd < 0) {
-            /* Rare: file disappeared between stat and open */
             free(req->headers); free(req);
-            return;
+            return 0;
         }
         char fbuf[SEND_BUF_SIZE];
         ssize_t nr;
         while ((nr = read(file_fd, fbuf, sizeof(fbuf))) > 0) {
-            if (write_all(conn_fd, fbuf, nr) < 0) break;
+            if (write_all(conn_fd, fbuf, (size_t)nr) < 0) break;
         }
         close(file_fd);
     }
 
     free(req->headers);
     free(req);
+    return keep_alive;
+}
+
+/* ── connection handler (loops over pipelined requests) ─────────────── */
+static void handle_connection(int conn_fd, const char *www_root) {
+    char leftover[RECV_BUF_SIZE];
+    int  leftover_len = 0;
+
+    /* Keep serving requests on this connection until it's time to close */
+    while (handle_one_request(conn_fd, www_root, leftover, &leftover_len))
+        ;
 }
 
 /* ── main ────────────────────────────────────────────────────────────── */
@@ -237,7 +334,8 @@ int main(int argc, char *argv[]) {
             case 'p': listen_port = atoi(optarg); break;
             case 'r': www_root    = optarg;       break;
             default:
-                fprintf(stderr, "Usage: %s --port <port> --root <wwwRoot>\n", argv[0]);
+                fprintf(stderr,
+                    "Usage: %s --port <port> --root <wwwRoot>\n", argv[0]);
                 return 1;
         }
     }
@@ -251,7 +349,6 @@ int main(int argc, char *argv[]) {
     int listen_fd = socket(AF_INET, SOCK_STREAM, 0);
     if (listen_fd < 0) { perror("socket"); return 1; }
 
-    /* Allow reuse so we can restart quickly without "Address already in use" */
     int yes = 1;
     setsockopt(listen_fd, SOL_SOCKET, SO_REUSEADDR, &yes, sizeof(yes));
 
@@ -278,12 +375,12 @@ int main(int argc, char *argv[]) {
         int conn_fd = accept(listen_fd,
                              (struct sockaddr *)&client_addr, &client_len);
         if (conn_fd < 0) {
-            if (errno == EINTR) continue;   /* interrupted by signal */
+            if (errno == EINTR) continue;
             perror("accept");
             continue;
         }
 
-        handle_request(conn_fd, www_root);
+        handle_connection(conn_fd, www_root);
         close(conn_fd);
     }
 
